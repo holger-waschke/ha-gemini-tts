@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Gemini TTS",
+        "description": "Configure the Gemini TTS backend and bundled Lovelace reader card. {key_hint}",
+        "data": {
+          "api_key": "Gemini API Key (optional if Google Generative AI is configured)",
+          "default_model": "Default Model",
+          "default_voice": "Default Voice",
+          "default_style": "Default Narration Style"
+        }
+      }
+    },
+    "error": {
+      "api_key_required": "Enter a Gemini API key or configure the Google Generative AI integration first."
+    },
+    "abort": {
+      "already_configured": "Gemini TTS is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Gemini TTS Options",
+        "description": "Update your Gemini API key or default narration settings. Leave API key blank to reuse Google Generative AI.",
+        "data": {
+          "api_key": "Gemini API Key",
+          "default_model": "Default Model",
+          "default_voice": "Default Voice",
+          "default_style": "Default Narration Style"
+        }
+      }
+    },
+    "error": {
+      "api_key_required": "Enter a Gemini API key or configure the Google Generative AI integration first."
+    }
+  }
+}

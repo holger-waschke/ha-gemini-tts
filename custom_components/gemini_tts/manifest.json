@@ -1,0 +1,12 @@
+{
+  "domain": "gemini_tts",
+  "name": "Gemini TTS",
+  "codeowners": ["@holger-waschke"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http"],
+  "after_dependencies": ["google_generative_ai_conversation"],
+  "documentation": "https://github.com/holger-waschke/ha-gemini-tts",
+  "issue_tracker": "https://github.com/holger-waschke/ha-gemini-tts/issues",
+  "iot_class": "cloud_push",
+  "version": "1.0.0"
+}

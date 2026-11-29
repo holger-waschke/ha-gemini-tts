@@ -1,0 +1,40 @@
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate JSON files
+        run: |
+          python3 -c '
+          import glob, json
+          for path in ["hacs.json", *glob.glob("custom_components/**/*.json", recursive=True)]:
+              with open(path, encoding="utf-8") as f:
+                  json.load(f)
+              print("Valid JSON:", path)
+          '
+
+      - name: Check Python syntax
+        run: python3 -m py_compile custom_components/gemini_tts/*.py
+
+      - name: Check JS syntax and run card unit tests
+        run: |
+          node --check custom_components/gemini_tts/frontend/gemini-tts-card.js
+          node tests/test_card.mjs

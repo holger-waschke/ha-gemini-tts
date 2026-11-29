@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Gemini TTS",
+        "description": "Konfiguriere das Gemini-TTS-Backend und die integrierte Lovelace-Vorlesekarte. {key_hint}",
+        "data": {
+          "api_key": "Gemini API-Schluessel (optional, falls Google Generative AI eingerichtet ist)",
+          "default_model": "Standard-Modell",
+          "default_voice": "Standard-Stimme",
+          "default_style": "Standard-Sprechstil"
+        }
+      }
+    },
+    "error": {
+      "api_key_required": "Bitte einen Gemini API-Schluessel angeben oder zuerst die Integration Google Generative AI einrichten."
+    },
+    "abort": {
+      "already_configured": "Gemini TTS ist bereits eingerichtet."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Gemini TTS Optionen",
+        "description": "Aktualisiere den Gemini API-Schluessel oder die Standard-Vorleseeinstellungen. Leer lassen, um Google Generative AI weiterzuverwenden.",
+        "data": {
+          "api_key": "Gemini API-Schluessel",
+          "default_model": "Standard-Modell",
+          "default_voice": "Standard-Stimme",
+          "default_style": "Standard-Sprechstil"
+        }
+      }
+    },
+    "error": {
+      "api_key_required": "Bitte einen Gemini API-Schluessel angeben oder zuerst die Integration Google Generative AI einrichten."
+    }
+  }
+}
