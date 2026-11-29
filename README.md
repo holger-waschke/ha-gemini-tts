@@ -67,6 +67,7 @@ prevent_refresh: false # optional: set true to keep dashboard active during long
 | `style` | string | Integration default | Default narration style prompt sent to Gemini 3.8 TTS |
 | `native_tts_entity` | string | `tts.google_ai_tts` | Home Assistant TTS entity used when *Home Assistant native TTS* is selected |
 | `tts_language` | string | Auto from HA locale | BCP-47 language code passed to the native TTS entity |
+| `persist_cache` | boolean | `true` | Persist hashed audio cache in IndexedDB for 60 minutes (set `false` on shared kiosks/tablets) |
 | `prevent_refresh` | boolean | `false` | Opt-in: prevents Home Assistant from suspending/refreshing the dashboard tab while audio is playing |
 
 ## Development & Tests

@@ -8,12 +8,15 @@
           "api_key": "Gemini API-Schluessel (optional, falls Google Generative AI eingerichtet ist)",
           "default_model": "Standard-Modell",
           "default_voice": "Standard-Stimme",
-          "default_style": "Standard-Sprechstil"
+          "default_style": "Standard-Sprechstil",
+          "admin_only": "TTS-API-Endpunkt nur fuer Administratoren erlauben"
         }
       }
     },
     "error": {
-      "api_key_required": "Bitte einen Gemini API-Schluessel angeben oder zuerst die Integration Google Generative AI einrichten."
+      "api_key_required": "Bitte einen Gemini API-Schluessel angeben oder zuerst die Integration Google Generative AI einrichten.",
+      "invalid_api_key": "Der API-Schluessel enthaelt ungueltige Leer- oder Steuerzeichen.",
+      "style_too_long": "Der Sprechstil darf hoechstens 400 Zeichen lang sein."
     },
     "abort": {
       "already_configured": "Gemini TTS ist bereits eingerichtet."
@@ -23,17 +26,21 @@
     "step": {
       "init": {
         "title": "Gemini TTS Optionen",
-        "description": "Aktualisiere den Gemini API-Schluessel oder die Standard-Vorleseeinstellungen. Leer lassen, um Google Generative AI weiterzuverwenden.",
+        "description": "API-Schluessel leer lassen, um den aktuellen Schluessel zu behalten, oder neuen Schluessel eingeben.",
         "data": {
-          "api_key": "Gemini API-Schluessel",
+          "api_key": "Neuer Gemini API-Schluessel (leer lassen zum Behalten)",
+          "clear_api_key": "Eigenen API-Schluessel entfernen und Google Generative AI verwenden",
           "default_model": "Standard-Modell",
           "default_voice": "Standard-Stimme",
-          "default_style": "Standard-Sprechstil"
+          "default_style": "Standard-Sprechstil",
+          "admin_only": "TTS-API-Endpunkt nur fuer Administratoren erlauben"
         }
       }
     },
     "error": {
-      "api_key_required": "Bitte einen Gemini API-Schluessel angeben oder zuerst die Integration Google Generative AI einrichten."
+      "api_key_required": "Bitte einen Gemini API-Schluessel angeben oder zuerst die Integration Google Generative AI einrichten.",
+      "invalid_api_key": "Der API-Schluessel enthaelt ungueltige Leer- oder Steuerzeichen.",
+      "style_too_long": "Der Sprechstil darf hoechstens 400 Zeichen lang sein."
     }
   }
 }

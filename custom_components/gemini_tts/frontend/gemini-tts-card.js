@@ -1,10 +1,13 @@
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.0.1";
 const SPEED_STORAGE_KEY = "geminiTtsPlaybackSpeed";
 const SPEED_OPTIONS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2];
 const SKIP_SECONDS = 5;
+const MAX_TEXT_LENGTH = 50000;
+const MAX_CACHE_BYTES = 30 * 1024 * 1024;
+const CACHE_TTL_MS = 60 * 60 * 1000;
 const CACHE_DB_NAME = "gemini-tts-card-cache";
 const CACHE_STORE_NAME = "audio";
-const CACHE_RECORD_KEY = "latest";
+const CACHE_META_KEY = "meta";
 const DEFAULT_MODEL = "gemini-3.8-flash-lite-tts";
 const DEFAULT_VOICE = "Charon";
 const DEFAULT_STYLE = "Calm, clear narration with natural pacing";
@@ -77,6 +80,8 @@ const I18N = {
     edit_hint: "Edit mode",
     chars: (n) => `${n} ${n === 1 ? "char" : "chars"}`,
     enter_text_first: "Please enter or paste text first.",
+    text_too_long: (max) => `Text is too long (maximum ${max} characters).`,
+    invalid_audio_url: "Blocked unexpected audio URL from TTS engine.",
     clipboard_failed: "Clipboard access was blocked by the browser.",
     generating_chunk: (i, total) => `Generating chunk ${i} of ${total}...`,
     chunk_label: (i, total) => `Chunk ${i} / ${total}`,
@@ -96,7 +101,8 @@ const I18N = {
     editor_style: "Default narration style",
     editor_native_entity: "Native TTS entity (for HA native TTS option)",
     editor_tts_lang: "Native TTS language code (optional, e.g. en-US, de-DE)",
-    editor_prevent_refresh: "Keep dashboard active during playback (prevents background tab refresh)",
+    editor_persist_cache: "Persist cached audio in browser (disable on shared kiosks)",
+    editor_prevent_refresh: "Keep dashboard active during playback (experimental, session-wide)",
   },
   de: {
     default_title: "Text mit Gemini vorlesen",
@@ -125,6 +131,8 @@ const I18N = {
     edit_hint: "Bearbeitungsmodus",
     chars: (n) => `${n} Zeichen`,
     enter_text_first: "Bitte zuerst Text einfuegen.",
+    text_too_long: (max) => `Text ist zu lang (maximal ${max} Zeichen).`,
+    invalid_audio_url: "Unerwartete Audio-URL der TTS-Engine blockiert.",
     clipboard_failed: "Zugriff auf die Zwischenablage wurde vom Browser blockiert.",
     generating_chunk: (i, total) => `Gemini erzeugt Abschnitt ${i} von ${total}...`,
     chunk_label: (i, total) => `Abschnitt ${i} / ${total}`,
@@ -144,7 +152,8 @@ const I18N = {
     editor_style: "Standard-Sprechstil",
     editor_native_entity: "Native TTS-Entitaet (fuer HA-TTS Option)",
     editor_tts_lang: "Sprachcode fuer natives TTS (optional, z.B. de-DE, en-US)",
-    editor_prevent_refresh: "Dashboard waehrend Wiedergabe aktiv halten (verhindert Reload im Hintergrund)",
+    editor_persist_cache: "Audio im Browser zwischenspeichern (auf geteilten Tablets deaktivieren)",
+    editor_prevent_refresh: "Dashboard waehrend Wiedergabe aktiv halten (experimentell, sitzungsweit)",
   },
 };
 
@@ -181,7 +190,8 @@ function resolveTtsLanguage(config, hass) {
     pl: "pl-PL",
     pt: "pt-PT",
   };
-  return map[haLang.toLowerCase()] || "en-US";
+  const key = haLang.toLowerCase();
+  return Object.hasOwn(map, key) ? map[key] : "en-US";
 }
 
 function escapeHtml(str) {
@@ -189,7 +199,8 @@ function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function loadSavedSpeed() {
@@ -225,6 +236,47 @@ function makeCacheKey(model, voice, style, nativeEntity, ttsLang, text) {
   return [model, voice, style, text].join("\u0000");
 }
 
+function fallbackHashString(input) {
+  // Non-plaintext deterministic 128-bit FNV-1a fallback when crypto.subtle is unavailable (e.g. plain HTTP).
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  let h3 = 0x811c9dc5 ^ 0x85ebca6b;
+  let h4 = 0x811c9dc5 ^ 0xc2b2ae35;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((c + i) & 0xffff), 0x01000193) >>> 0;
+    h3 = Math.imul(h3 ^ ((c ^ (i * 31)) & 0xffff), 0x01000193) >>> 0;
+    h4 = Math.imul(h4 ^ ((c + i * 17) & 0xffff), 0x01000193) >>> 0;
+  }
+  return (
+    "fnv:" +
+    [h1, h2, h3, h4].map((v) => v.toString(16).padStart(8, "0")).join("") +
+    `:${input.length}`
+  );
+}
+
+async function hashCacheKey(rawKey) {
+  try {
+    if (
+      typeof crypto !== "undefined" &&
+      crypto?.subtle &&
+      typeof crypto.subtle.digest === "function" &&
+      typeof TextEncoder === "function"
+    ) {
+      const encoded = new TextEncoder().encode(rawKey);
+      const digest = await crypto.subtle.digest("SHA-256", encoded);
+      const bytes = new Uint8Array(digest);
+      let hex = "sha256:";
+      for (let i = 0; i < bytes.length; i += 1) {
+        hex += bytes[i].toString(16).padStart(2, "0");
+      }
+      return hex;
+    }
+  } catch (_) {}
+  return fallbackHashString(rawKey);
+}
+
 function openCacheDb() {
   return new Promise((resolve) => {
     try {
@@ -232,12 +284,13 @@ function openCacheDb() {
         resolve(null);
         return;
       }
-      const req = window.indexedDB.open(CACHE_DB_NAME, 1);
+      const req = window.indexedDB.open(CACHE_DB_NAME, 2);
       req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(CACHE_STORE_NAME)) {
-          db.createObjectStore(CACHE_STORE_NAME);
+        if (db.objectStoreNames.contains(CACHE_STORE_NAME)) {
+          db.deleteObjectStore(CACHE_STORE_NAME);
         }
+        db.createObjectStore(CACHE_STORE_NAME);
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
@@ -247,66 +300,116 @@ function openCacheDb() {
   });
 }
 
-async function loadCacheFromDb(expectedKey) {
+async function clearCacheDb() {
   const db = await openCacheDb();
-  if (!db) return null;
-  return await new Promise((resolve) => {
+  if (!db) return;
+  await new Promise((resolve) => {
     try {
-      const tx = db.transaction(CACHE_STORE_NAME, "readonly");
-      const req = tx.objectStore(CACHE_STORE_NAME).get(CACHE_RECORD_KEY);
-      req.onsuccess = () => {
-        const rec = req.result;
+      const tx = db.transaction(CACHE_STORE_NAME, "readwrite");
+      tx.objectStore(CACHE_STORE_NAME).clear();
+      tx.oncomplete = () => {
         db.close();
-        if (!rec || rec.key !== expectedKey || !Array.isArray(rec.rawEntries)) {
-          resolve(null);
-          return;
-        }
-        const rawBuffers = new Map();
-        for (const [idx, data] of rec.rawEntries) {
-          if (data instanceof ArrayBuffer) {
-            rawBuffers.set(idx, data);
-          } else if (ArrayBuffer.isView(data)) {
-            rawBuffers.set(
-              idx,
-              data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
-            );
-          }
-        }
-        resolve({ key: rec.key, rawBuffers });
+        resolve();
       };
-      req.onerror = () => {
+      tx.onerror = () => {
         db.close();
-        resolve(null);
+        resolve();
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve();
       };
     } catch (_) {
       try {
         db.close();
       } catch (_) {}
-      resolve(null);
+      resolve();
     }
   });
 }
 
-async function saveCacheToDb(cacheObj) {
-  if (!cacheObj || !cacheObj.key || !(cacheObj.rawBuffers instanceof Map)) return;
+async function loadCacheFromDb(expectedHash) {
+  const db = await openCacheDb();
+  if (!db) return null;
+  const meta = await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(CACHE_STORE_NAME, "readonly");
+      const req = tx.objectStore(CACHE_STORE_NAME).get(CACHE_META_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+
+  if (!meta || typeof meta !== "object" || !meta.hash) {
+    db.close();
+    return null;
+  }
+
+  const isExpired =
+    typeof meta.updatedAt !== "number" || Date.now() - meta.updatedAt > CACHE_TTL_MS;
+  if (isExpired) {
+    db.close();
+    await clearCacheDb();
+    return null;
+  }
+
+  if (meta.hash !== expectedHash || !Array.isArray(meta.indices)) {
+    db.close();
+    return null;
+  }
+
+  const rawBuffers = new Map();
+  let totalBytes = 0;
+  for (const idx of meta.indices) {
+    const chunkData = await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(CACHE_STORE_NAME, "readonly");
+        const req = tx.objectStore(CACHE_STORE_NAME).get(`chunk:${idx}`);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    let arrBuf = null;
+    if (chunkData instanceof ArrayBuffer) {
+      arrBuf = chunkData;
+    } else if (ArrayBuffer.isView(chunkData)) {
+      arrBuf = chunkData.buffer.slice(
+        chunkData.byteOffset,
+        chunkData.byteOffset + chunkData.byteLength
+      );
+    }
+    if (arrBuf && totalBytes + arrBuf.byteLength <= MAX_CACHE_BYTES) {
+      rawBuffers.set(idx, arrBuf);
+      totalBytes += arrBuf.byteLength;
+    }
+  }
+  db.close();
+  return rawBuffers.size > 0 ? { key: expectedHash, rawBuffers, totalBytes } : null;
+}
+
+async function saveChunkToDb(cacheHash, index, rawBuffer, allIndices, resetStore = false) {
+  if (!cacheHash || !(rawBuffer instanceof ArrayBuffer) || rawBuffer.byteLength === 0) return;
   const db = await openCacheDb();
   if (!db) return;
   await new Promise((resolve) => {
     try {
-      const rawEntries = [];
-      for (const [idx, buf] of cacheObj.rawBuffers.entries()) {
-        if (buf instanceof ArrayBuffer && buf.byteLength > 0) {
-          rawEntries.push([idx, buf.slice(0)]);
-        }
-      }
       const tx = db.transaction(CACHE_STORE_NAME, "readwrite");
-      tx.objectStore(CACHE_STORE_NAME).put(
+      const store = tx.objectStore(CACHE_STORE_NAME);
+      if (resetStore) {
+        store.clear();
+      }
+      store.put(rawBuffer.slice(0), `chunk:${index}`);
+      store.put(
         {
-          key: cacheObj.key,
-          rawEntries,
+          hash: cacheHash,
+          indices: allIndices,
           updatedAt: Date.now(),
         },
-        CACHE_RECORD_KEY
+        CACHE_META_KEY
       );
       tx.oncomplete = () => {
         db.close();
@@ -329,9 +432,21 @@ async function saveCacheToDb(cacheObj) {
   });
 }
 
+const CLOSING_PUNCT = new Set(['"', "'", "»", "«", "„", "“", "”", ")", "]"]);
+const SENTENCE_END_PUNCT = new Set([".", "!", "?", "…"]);
+const CLAUSE_END_PUNCT = new Set([",", ";", ":", "—", "–"]);
+
+function stripTrailingClosers(str) {
+  let end = str.length;
+  while (end > 0 && CLOSING_PUNCT.has(str[end - 1])) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
 function isSentenceEndingWord(word) {
-  if (!/[.!?…]["'»«„“”)\]]*$/.test(word)) return false;
-  const bare = word.replace(/["'»«„“”)\]]+$/g, "");
+  const bare = stripTrailingClosers(word);
+  if (!bare || !SENTENCE_END_PUNCT.has(bare[bare.length - 1])) return false;
   if (/^\d+\.$/.test(bare)) return false;
   if (
     /^(dr|prof|mr|mrs|ms|nr|no|ca|bzw|usw|etc|vs|inc|ltd|jr|sr|mio|mrd|st|str|tel|vgl|abs|art|ggf|inkl|zzgl|evtl|sog|bsp|e\.g|i\.e|z\.b|d\.h|u\.a|o\.a|i\.d\.r)\.$/i.test(
@@ -343,8 +458,18 @@ function isSentenceEndingWord(word) {
   return true;
 }
 
+function trimNonWordEdges(token) {
+  const isLeadOk = (ch) => /[\p{L}\p{N}]/u.test(ch);
+  const isTrailOk = (ch) => /[\p{L}\p{N}%€$£]/u.test(ch);
+  let start = 0;
+  let end = token.length;
+  while (start < end && !isLeadOk(token[start])) start += 1;
+  while (end > start && !isTrailOk(token[end - 1])) end -= 1;
+  return token.slice(start, end);
+}
+
 function estimateWordWeight(token) {
-  const cleaned = token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}%€$£]+$/gu, "");
+  const cleaned = trimNonWordEdges(token);
   if (!cleaned) return 0.5;
 
   let syllables = 0;
@@ -377,9 +502,11 @@ function estimateWordWeight(token) {
   }
 
   let weight = Math.max(0.8, syllables) + lettersOnly.length * 0.06;
-  if (/[.!?…]["'»«„“”)\]]*$/.test(token)) {
+  const bare = stripTrailingClosers(token);
+  const lastChar = bare ? bare[bare.length - 1] : "";
+  if (SENTENCE_END_PUNCT.has(lastChar)) {
     weight += 0.75;
-  } else if (/[,;:—–]["'»«„“”)\]]*$/.test(token)) {
+  } else if (CLAUSE_END_PUNCT.has(lastChar)) {
     weight += 0.35;
   } else if (lettersOnly.length > 3) {
     weight += 0.15;
@@ -530,8 +657,10 @@ function buildChunkWordTimings(decoded, chunkWords) {
   matchedAnchors[0] = 0;
   matchedAnchors[S] = A - 1;
 
-  if (S > 1 && pauses.length > 0) {
+  if (S > 1 && pauses.length > 0 && S * A <= 4000) {
     const INF = 1e9;
+    const MAX_SENTENCE_SKIP = 6;
+    const MAX_ANCHOR_STEP = 8;
     const dp = Array.from({ length: S + 1 }, () => new Float64Array(A).fill(INF));
     const prevK = Array.from({ length: S + 1 }, () => new Int32Array(A).fill(-1));
     const prevJ = Array.from({ length: S + 1 }, () => new Int32Array(A).fill(-1));
@@ -540,15 +669,16 @@ function buildChunkWordTimings(decoded, chunkWords) {
     for (let k = 1; k <= S; k += 1) {
       const jMin = k === S ? A - 1 : 1;
       const jMax = k === S ? A - 1 : A - 2;
+      const pkMin = k === S ? 0 : Math.max(0, k - MAX_SENTENCE_SKIP);
       for (let j = jMin; j <= jMax; j += 1) {
         const curA = allAnchors[j];
         const driftCost = k === S ? 0 : 1.4 * Math.abs(curA.activeFrac - breakExpected[k]);
         const pauseReward = k === S ? 0 : Math.min(0.65, curA.duration * 1.15);
 
-        for (let pk = 0; pk < k; pk += 1) {
+        for (let pk = pkMin; pk < k; pk += 1) {
           const expectedSpan = breakExpected[k] - breakExpected[pk];
           const skipCost = 0.3 * (k - pk - 1);
-          const pjMin = pk === 0 ? 0 : 1;
+          const pjMin = pk === 0 ? 0 : Math.max(1, j - MAX_ANCHOR_STEP);
           const pjMax = pk === 0 ? 0 : j - 1;
           for (let pj = pjMin; pj <= pjMax; pj += 1) {
             const base = dp[pk][pj];
@@ -672,7 +802,14 @@ function findActiveTimingIndex(timings, posSec) {
 }
 
 function stretchAudioBuffer(ctx, decoded, speed) {
-  if (!decoded || Math.abs(speed - 1) < 0.001) {
+  if (
+    !decoded ||
+    !Number.isFinite(speed) ||
+    speed <= 0 ||
+    Math.abs(speed - 1) < 0.001 ||
+    decoded.numberOfChannels <= 0 ||
+    decoded.length <= 0
+  ) {
     return decoded;
   }
 
@@ -805,7 +942,8 @@ function stretchAudioBuffer(ctx, decoded, speed) {
   return outBuffer;
 }
 
-const sharedState = (window.__geminiTtsSharedState = window.__geminiTtsSharedState || {
+// Module-private state closure (intentionally not exposed on window).
+const sharedState = {
   cardEl: null,
   styleEl: null,
   cardVersion: "",
@@ -814,6 +952,7 @@ const sharedState = (window.__geminiTtsSharedState = window.__geminiTtsSharedSta
   config: null,
   serverDefaults: null,
   serverDefaultsRequested: false,
+  refreshProtectionApplied: false,
   cancelled: false,
   runId: 0,
   playToken: 0,
@@ -854,22 +993,28 @@ const sharedState = (window.__geminiTtsSharedState = window.__geminiTtsSharedSta
   wordSpans: [],
   wordMetaList: [],
   audioUrls: [],
-});
+};
 
-if (typeof sharedState.playbackSpeed !== "number" || !SPEED_OPTIONS.includes(sharedState.playbackSpeed)) {
-  sharedState.playbackSpeed = loadSavedSpeed();
+function startKeepAlivePing() {
+  if (sharedState.pingInterval) return;
+  sharedState.pingInterval = window.setInterval(() => {
+    const conn = sharedState.hass?.connection;
+    if (conn && conn.connected && typeof conn.ping === "function") {
+      conn.ping().catch(() => {});
+    }
+  }, 30000);
 }
-if (!(sharedState.chunkTimings instanceof Map)) sharedState.chunkTimings = new Map();
-if (!(sharedState.decodedCache instanceof Map)) sharedState.decodedCache = new Map();
-if (!Array.isArray(sharedState.wordSpans)) sharedState.wordSpans = [];
-if (!Array.isArray(sharedState.wordMetaList)) sharedState.wordMetaList = [];
+
+function stopKeepAlivePing() {
+  if (sharedState.pingInterval) {
+    window.clearInterval(sharedState.pingInterval);
+    sharedState.pingInterval = undefined;
+  }
+}
 
 function preventDashboardRefresh(hass) {
-  try {
-    if (window.localStorage.getItem("suspendWhenHidden") !== "false") {
-      window.localStorage.setItem("suspendWhenHidden", "false");
-    }
-  } catch (_) {}
+  if (sharedState.refreshProtectionApplied) return;
+  sharedState.refreshProtectionApplied = true;
 
   const haRoot = document.querySelector("home-assistant");
   if (haRoot) {
@@ -898,28 +1043,22 @@ function preventDashboardRefresh(hass) {
     const HuiView = customElements.get("hui-view");
     if (!HuiView?.prototype || HuiView.prototype.__geminiTtsNoRefreshPatched) return;
     const origSetConfig = HuiView.prototype._setConfig;
+    if (typeof origSetConfig !== "function") return;
     HuiView.prototype._setConfig = function (config, isStrategy) {
-      if (
-        this._config &&
-        this._layoutElement &&
-        this._layoutElementType === config?.type &&
-        JSON.stringify(config) === JSON.stringify(this._config)
-      ) {
-        return;
-      }
+      try {
+        if (
+          this._config &&
+          this._layoutElement &&
+          this._layoutElementType === config?.type &&
+          JSON.stringify(config) === JSON.stringify(this._config)
+        ) {
+          return;
+        }
+      } catch (_) {}
       return origSetConfig.call(this, config, isStrategy);
     };
     HuiView.prototype.__geminiTtsNoRefreshPatched = true;
   });
-
-  if (!sharedState.pingInterval) {
-    sharedState.pingInterval = window.setInterval(() => {
-      const conn = sharedState.hass?.connection;
-      if (conn && conn.connected && typeof conn.ping === "function") {
-        conn.ping().catch(() => {});
-      }
-    }, 30000);
-  }
 }
 
 class GeminiTtsCard extends HTMLElement {
@@ -1528,6 +1667,7 @@ class GeminiTtsCard extends HTMLElement {
       sharedState.abortController = undefined;
     }
     this.stopCurrentSource();
+    stopKeepAlivePing();
     sharedState.isPaused = false;
     sharedState.playbackActive = false;
     sharedState.isSeeking = false;
@@ -1559,6 +1699,7 @@ class GeminiTtsCard extends HTMLElement {
   finishPlayback(runId) {
     if (runId !== sharedState.runId) return;
     this.stopCurrentSource();
+    stopKeepAlivePing();
     sharedState.isPaused = false;
     sharedState.playbackActive = false;
     sharedState.isSeeking = false;
@@ -1593,6 +1734,7 @@ class GeminiTtsCard extends HTMLElement {
       return;
     }
     this.stopCurrentSource();
+    stopKeepAlivePing();
     sharedState.isPaused = false;
     sharedState.playbackActive = false;
     sharedState.isSeeking = false;
@@ -1609,10 +1751,18 @@ class GeminiTtsCard extends HTMLElement {
     this.revokeAudioUrls();
     this.setReaderMode(false);
     this.updateControlStates();
-    const detail =
-      error?.body?.message ||
-      error?.message ||
-      (typeof error === "string" ? error : JSON.stringify(error));
+    let detail = error?.body?.message || error?.message;
+    if (!detail) {
+      if (typeof error === "string") {
+        detail = error;
+      } else {
+        try {
+          detail = JSON.stringify(error);
+        } catch (_) {
+          detail = "Unknown error";
+        }
+      }
+    }
     this.setStatusText(this.t().failed(detail));
   }
 
@@ -1627,10 +1777,10 @@ class GeminiTtsCard extends HTMLElement {
     let match;
     while ((match = regex.exec(text)) !== null) {
       const raw = match[0];
-      const leadMatch = raw.match(/^\s*/);
-      const trailMatch = raw.match(/\s*$/);
-      const start = match.index + (leadMatch ? leadMatch[0].length : 0);
-      const end = match.index + raw.length - (trailMatch ? trailMatch[0].length : 0);
+      const leadLen = raw.length - raw.trimStart().length;
+      const trailLen = raw.length - raw.trimEnd().length;
+      const start = match.index + leadLen;
+      const end = match.index + raw.length - trailLen;
       if (end > start) {
         rawSegments.push({ start, end, text: text.slice(start, end) });
       }
@@ -1729,7 +1879,26 @@ class GeminiTtsCard extends HTMLElement {
 
       if (sharedState.cancelled || runId !== sharedState.runId) return undefined;
 
-      const response = await fetch(result.path, {
+      if (typeof result?.path !== "string" || !result.path) {
+        throw new Error(this.t().invalid_audio_url);
+      }
+      const origin =
+        typeof window !== "undefined" && window.location?.origin
+          ? window.location.origin
+          : "http://localhost";
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(result.path, origin);
+      } catch (_) {
+        throw new Error(this.t().invalid_audio_url);
+      }
+      if (parsedUrl.origin !== origin || !parsedUrl.pathname.startsWith("/api/tts_proxy/")) {
+        throw new Error(this.t().invalid_audio_url);
+      }
+
+      const response = await fetch(`${parsedUrl.pathname}${parsedUrl.search}`, {
+        credentials: "same-origin",
+        redirect: "error",
         signal: sharedState.abortController?.signal,
       });
       if (!response.ok) {
@@ -1737,12 +1906,29 @@ class GeminiTtsCard extends HTMLElement {
       }
       audioBlob = await response.blob();
     } else {
-      const result = await hass.callApi("POST", "gemini_tts/speak", {
+      const bodyObj = {
         message: text,
         model,
         voice,
         style,
-      });
+      };
+      let result;
+      if (typeof hass.fetchWithAuth === "function") {
+        const response = await hass.fetchWithAuth("/api/gemini_tts/speak", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(bodyObj),
+          signal: sharedState.abortController?.signal,
+        });
+        const respData = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(respData?.message || `HTTP ${response.status}`);
+        }
+        result = respData;
+      } else {
+        result = await hass.callApi("POST", "gemini_tts/speak", bodyObj);
+      }
+      if (sharedState.cancelled || runId !== sharedState.runId) return undefined;
       const binary = atob(result.audio);
       const bytes = new Uint8Array(binary.length);
       for (let index = 0; index < binary.length; index += 1) {
@@ -1759,15 +1945,30 @@ class GeminiTtsCard extends HTMLElement {
   }
 
   storeChunkInAudioCache(cacheKey, index, rawBuffer) {
-    if (!cacheKey || !(rawBuffer instanceof ArrayBuffer)) return;
+    if (!cacheKey || !(rawBuffer instanceof ArrayBuffer) || rawBuffer.byteLength === 0) return;
+    let isNewKey = false;
     if (!sharedState.audioCache || sharedState.audioCache.key !== cacheKey) {
       sharedState.audioCache = {
         key: cacheKey,
         rawBuffers: new Map(),
+        totalBytes: 0,
       };
+      isNewKey = true;
+    }
+    const existing = sharedState.audioCache.rawBuffers.get(index);
+    const prevBytes = existing ? existing.byteLength : 0;
+    const nextTotal = (sharedState.audioCache.totalBytes || 0) - prevBytes + rawBuffer.byteLength;
+    if (nextTotal > MAX_CACHE_BYTES) {
+      return;
     }
     sharedState.audioCache.rawBuffers.set(index, rawBuffer);
-    saveCacheToDb(sharedState.audioCache).catch(() => {});
+    sharedState.audioCache.totalBytes = nextTotal;
+
+    const cfg = this.config || sharedState.config || {};
+    if (cfg.persist_cache !== false) {
+      const indices = [...sharedState.audioCache.rawBuffers.keys()].sort((a, b) => a - b);
+      saveChunkToDb(cacheKey, index, rawBuffer, indices, isNewKey).catch(() => {});
+    }
   }
 
   getChunkRaw(index, runId) {
@@ -2015,6 +2216,10 @@ class GeminiTtsCard extends HTMLElement {
       this.setStatusText(this.t().enter_text_first);
       return;
     }
+    if (trimmed.length > MAX_TEXT_LENGTH) {
+      this.setStatusText(this.t().text_too_long(MAX_TEXT_LENGTH));
+      return;
+    }
 
     const cfg = this.config || sharedState.config || {};
     const hass = this._hass || sharedState.hass;
@@ -2023,7 +2228,7 @@ class GeminiTtsCard extends HTMLElement {
     const style = (cardEl.querySelector(".style-input")?.value ?? DEFAULT_STYLE).trim();
     const nativeEntity = cfg.native_tts_entity || DEFAULT_NATIVE_ENTITY;
     const ttsLang = resolveTtsLanguage(cfg, hass);
-    const cacheKey = makeCacheKey(model, voice, style, nativeEntity, ttsLang, trimmed);
+    const rawCacheKey = makeCacheKey(model, voice, style, nativeEntity, ttsLang, trimmed);
 
     this.stop();
     sharedState.cancelled = false;
@@ -2031,11 +2236,13 @@ class GeminiTtsCard extends HTMLElement {
 
     // Unlock Web Audio API synchronously inside the click gesture for iOS WebKit / Companion App.
     this.ensureAudioContext();
+    if (cfg.prevent_refresh === true) {
+      startKeepAlivePing();
+    }
 
     sharedState.selectedModel = model;
     sharedState.selectedVoice = voice;
     sharedState.selectedStyle = style;
-    sharedState.currentCacheKey = cacheKey;
     sharedState.currentText = rawText;
     sharedState.abortController = new AbortController();
     sharedState.audioUrls = [];
@@ -2057,8 +2264,17 @@ class GeminiTtsCard extends HTMLElement {
     this.setReaderMode(true);
     this.updateControlStates();
 
-    if (!sharedState.audioCache || sharedState.audioCache.key !== cacheKey) {
-      const persisted = await loadCacheFromDb(cacheKey);
+    const cacheHash = await hashCacheKey(rawCacheKey);
+    if (sharedState.cancelled || runId !== sharedState.runId) {
+      return;
+    }
+    sharedState.currentCacheKey = cacheHash;
+
+    if (
+      cfg.persist_cache !== false &&
+      (!sharedState.audioCache || sharedState.audioCache.key !== cacheHash)
+    ) {
+      const persisted = await loadCacheFromDb(cacheHash);
       if (sharedState.cancelled || runId !== sharedState.runId) {
         return;
       }
@@ -2314,7 +2530,7 @@ class GeminiTtsCard extends HTMLElement {
           <div class="speed-row">
             <div class="speed-header">
               <span class="field-label">${escapeHtml(t.speed)}</span>
-              <span class="speed-value">${formatSpeed(sharedState.playbackSpeed)}</span>
+              <span class="speed-value">${escapeHtml(formatSpeed(sharedState.playbackSpeed))}</span>
             </div>
             <div class="speed-options" role="group" aria-label="${escapeHtml(t.speed)}">
               ${speedButtonsHtml}
@@ -2642,6 +2858,9 @@ class GeminiTtsCard extends HTMLElement {
 
     cardEl.querySelector(".clear-btn").addEventListener("click", () => {
       textarea.value = "";
+      sharedState.currentText = "";
+      sharedState.audioCache = null;
+      clearCacheDb().catch(() => {});
       this.updateCharCount();
     });
 
@@ -2786,6 +3005,10 @@ class GeminiTtsCardEditor extends HTMLElement {
         <label>
           <span>${escapeHtml(t.editor_tts_lang)}</span>
           <input type="text" data-key="tts_language" value="${escapeHtml(cfg.tts_language || "")}" placeholder="en-US / de-DE" />
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" data-key="persist_cache" ${cfg.persist_cache !== false ? "checked" : ""} />
+          <span>${escapeHtml(t.editor_persist_cache)}</span>
         </label>
         <label class="checkbox-row">
           <input type="checkbox" data-key="prevent_refresh" ${cfg.prevent_refresh ? "checked" : ""} />

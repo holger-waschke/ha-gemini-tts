@@ -8,5 +8,5 @@
   "documentation": "https://github.com/holger-waschke/ha-gemini-tts",
   "issue_tracker": "https://github.com/holger-waschke/ha-gemini-tts/issues",
   "iot_class": "cloud_push",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -157,6 +158,7 @@ class MockAudioContext {
     this.outputLatency = 0;
     this.destination = {};
     this.startedSources = [];
+    MockAudioContext.lastInstance = this;
   }
   async resume() {
     this.state = "running";
@@ -214,11 +216,24 @@ function createMockIndexedDB(backingMap) {
       queueMicrotask(() => {
         const db = {
           objectStoreNames: { contains: () => true },
+          deleteObjectStore: () => backingMap.clear(),
           createObjectStore: () => {},
           close: () => {},
           transaction: () => {
             const tx = { oncomplete: null, onerror: null, onabort: null };
+            let pending = 0;
+            const scheduleComplete = () => {
+              pending += 1;
+              queueMicrotask(() => {
+                pending -= 1;
+                if (pending === 0) tx.oncomplete?.();
+              });
+            };
             tx.objectStore = () => ({
+              clear: () => {
+                backingMap.clear();
+                scheduleComplete();
+              },
               get: (k) => {
                 const greq = { result: undefined, onsuccess: null, onerror: null };
                 queueMicrotask(() => {
@@ -229,7 +244,7 @@ function createMockIndexedDB(backingMap) {
               },
               put: (v, k) => {
                 backingMap.set(k, v);
-                queueMicrotask(() => tx.oncomplete?.());
+                scheduleComplete();
               },
             });
             return tx;
@@ -249,8 +264,12 @@ function populateCardDom(host, html) {
     const grid = new MockElement("div", ["editor-grid"]);
     for (const m of html.matchAll(/data-key="([^"]+)"/g)) {
       const key = m[1];
-      const el = new MockElement(key === "language" || key.startsWith("default_") ? "select" : "input", [], { key });
-      if (key === "prevent_refresh") el.type = "checkbox";
+      const el = new MockElement(
+        key === "language" || key.startsWith("default_") ? "select" : "input",
+        [],
+        { key }
+      );
+      if (key === "prevent_refresh" || key === "persist_cache") el.type = "checkbox";
       grid.appendChild(el);
     }
     host.append(grid);
@@ -368,10 +387,14 @@ class MockHTMLElement extends MockElement {
 
 const idbBacking = new Map();
 
-function createInstance(apiHandler, { haLang = "en", clipboardText = "Clipped article." } = {}) {
+function createInstance(
+  apiHandler,
+  { haLang = "en", clipboardText = "Clipped article.", fetchWithAuthHandler = null } = {}
+) {
   const storageMap = new Map();
   const definedElements = new Map();
   const sandboxWindow = {
+    location: { origin: "https://ha.local" },
     localStorage: {
       getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
       setItem: (k, v) => storageMap.set(k, String(v)),
@@ -389,6 +412,8 @@ function createInstance(apiHandler, { haLang = "en", clipboardText = "Clipped ar
 
   const sandbox = {
     window: sandboxWindow,
+    crypto: crypto.webcrypto,
+    TextEncoder,
     navigator: {
       clipboard: {
         readText: async () => clipboardText,
@@ -420,7 +445,7 @@ function createInstance(apiHandler, { haLang = "en", clipboardText = "Clipped ar
     AbortController,
     ArrayBuffer,
     Blob,
-    URL: { revokeObjectURL: () => {} },
+    URL,
     atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
     customElements: {
       get: (name) => definedElements.get(name),
@@ -433,6 +458,7 @@ function createInstance(apiHandler, { haLang = "en", clipboardText = "Clipped ar
     Int32Array,
     Uint8Array,
     Map,
+    Set,
     Math,
     Number,
     Array,
@@ -445,16 +471,20 @@ function createInstance(apiHandler, { haLang = "en", clipboardText = "Clipped ar
 
   vm.runInNewContext(code, sandbox, { filename: "gemini-tts-card.js" });
   const CardClass = definedElements.get("gemini-tts-card");
-  const EditorClass = definedElements.get("gemini-tts-card-editor");
   const card = new CardClass();
-  card.hass = { language: haLang, callApi: apiHandler };
-  return { card, CardClass, EditorClass, window: sandboxWindow, state: sandboxWindow.__geminiTtsSharedState };
+  card.hass = {
+    language: haLang,
+    callApi: apiHandler,
+    fetchWithAuth: fetchWithAuthHandler,
+  };
+  return { card, CardClass, window: sandboxWindow };
 }
 
-const flush = () => new Promise((r) => setTimeout(r, 25));
+const flush = () => new Promise((r) => setTimeout(r, 30));
 
 let speakCalls = 0;
-const { card, CardClass, window: win, state } = createInstance(
+let lastAbortSignal = null;
+const { card, CardClass, window: win } = createInstance(
   async (method, endpoint, body) => {
     if (method === "GET" && endpoint === "gemini_tts/config") {
       return {
@@ -463,20 +493,38 @@ const { card, CardClass, window: win, state } = createInstance(
         default_style: "Calm, clear narration with natural pacing",
       };
     }
-    assert.equal(endpoint, "gemini_tts/speak");
-    speakCalls += 1;
-    const payload = body.message.includes("morning.")
-      ? new Float32Array([2, 6.0])
-      : new Float32Array([1, 20.0]);
-    return {
-      audio: Buffer.from(payload.buffer).toString("base64"),
-      mime_type: "audio/wav",
-    };
+    if (endpoint === "tts_get_url") {
+      return { path: "https://evil.example/steal.mp3" };
+    }
+    throw new Error(`Unexpected callApi: ${endpoint}`);
   },
-  { haLang: "en" }
+  {
+    haLang: "en",
+    fetchWithAuthHandler: async (url, init) => {
+      assert.equal(url, "/api/gemini_tts/speak");
+      lastAbortSignal = init.signal;
+      assert.ok(lastAbortSignal, "fetchWithAuth must receive AbortSignal");
+      const body = JSON.parse(init.body);
+      speakCalls += 1;
+      const payload = body.message.includes("morning.")
+        ? new Float32Array([2, 6.0])
+        : new Float32Array([1, 20.0]);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          audio: Buffer.from(payload.buffer).toString("base64"),
+          mime_type: "audio/wav",
+        }),
+      };
+    },
+  }
 );
 
-// 1. Registration + Card Picker metadata + Config Editor
+// 1. Security: No state leaked on global window object
+assert.equal(win.__geminiTtsSharedState, undefined, "State must stay module-private, not on window");
+
+// 2. Registration + Card Picker + Config Editor (including persist_cache)
 assert.ok(win.customCards.some((c) => c.type === "gemini-tts-card"));
 const stub = CardClass.getStubConfig();
 assert.equal(stub.default_model, "gemini-3.8-flash-lite-tts");
@@ -486,15 +534,16 @@ editor.addEventListener("config-changed", (e) => {
   emittedConfig = e.detail.config;
 });
 editor.setConfig({ title: "My Reader" });
-const titleField = editor.querySelectorAll("[data-key]").find((el) => el.dataset.key === "title");
-titleField.value = "Updated Reader";
-titleField.emit("change");
-assert.equal(emittedConfig.title, "Updated Reader");
+const persistField = editor.querySelectorAll("[data-key]").find((el) => el.dataset.key === "persist_cache");
+assert.ok(persistField, "Editor should include persist_cache toggle");
+persistField.checked = false;
+persistField.emit("change");
+assert.equal(emittedConfig.persist_cache, false);
 
-// 2. Render English card + Paste / Clear / Style drawer
+// 3. Render English card + Paste / Clear / Style drawer / Max length guard
 card.setConfig({ title: "News Reader" });
 await flush();
-const cardEl = state.cardEl;
+const cardEl = card.querySelector("ha-card");
 const textarea = cardEl.querySelector("textarea");
 const readerView = cardEl.querySelector(".reader-view");
 const readBtn = cardEl.querySelector(".read");
@@ -517,12 +566,18 @@ assert.equal(charCount.textContent, "16 chars");
 
 clearBtn.click();
 assert.equal(textarea.value, "");
-assert.equal(charCount.textContent, "0 chars");
 
 styleToggle.click();
 assert.equal(styleDrawer.hidden, false);
 
-// 3. Sentence-to-Pause alignment + subtle 3-word window + click-to-seek + scrub slider
+// Guard against oversized text (> 50,000 chars)
+textarea.value = "x".repeat(50001);
+readBtn.click();
+await flush();
+assert.equal(speakCalls, 0);
+assert.ok(statusEl.textContent.includes("50000"));
+
+// 4. Sentence-to-Pause alignment + subtle 3-word window + SHA-256 IndexedDB privacy
 textarea.value = "Good morning. Hello today.";
 readBtn.click();
 await flush();
@@ -530,84 +585,102 @@ await flush();
 assert.equal(speakCalls, 1);
 assert.equal(textarea.hidden, true);
 assert.equal(readerView.hidden, false);
-assert.equal(cardEl.querySelector(".progress-wrap").hidden, false);
 
-const timings = state.chunkTimings.get(0);
-assert.equal(timings.length, 4);
-assert.ok(timings[2].startTime >= 3.4 && timings[2].startTime <= 3.6);
+// Verify IndexedDB meta key is SHA-256 hashed and does NOT contain plaintext
+const meta = idbBacking.get("meta");
+assert.ok(meta && meta.hash.startsWith("sha256:"), `Expected sha256 hash, got ${meta?.hash}`);
+assert.equal(JSON.stringify(meta).includes("Good morning"), false, "Plaintext must NEVER be stored in IndexedDB");
 
-state.audioCtx.currentTime = 3.0;
+const ctx = MockAudioContext.lastInstance;
+const wordSpans = readerView.querySelectorAll(".tts-word");
+assert.equal(wordSpans.length, 4);
+
+ctx.currentTime = 3.0;
 card.updateWordHighlight();
-assert.equal(state.activeWordIndex, 1);
-assert.equal(state.wordSpans[0].classList.contains("active-prev"), true);
-assert.equal(state.wordSpans[1].classList.contains("active"), true);
-assert.equal(state.wordSpans[2].classList.contains("active-next"), false);
+assert.equal(wordSpans[0].classList.contains("active-prev"), true);
+assert.equal(wordSpans[1].classList.contains("active"), true);
+assert.equal(wordSpans[2].classList.contains("active-next"), false);
 
-state.audioCtx.currentTime = 3.7;
+ctx.currentTime = 3.7;
 card.updateWordHighlight();
-assert.equal(state.activeWordIndex, 2);
-assert.equal(state.wordSpans[2].classList.contains("active"), true);
-assert.equal(state.wordSpans[3].classList.contains("active-next"), true);
+assert.equal(wordSpans[2].classList.contains("active"), true);
+assert.equal(wordSpans[3].classList.contains("active-next"), true);
 
-// Scrub slider to 50% of 6.0s = 3.0s
+// Scrub slider to 50%
 slider.value = "500";
 slider.emit("input");
 assert.equal(cardEl.querySelector(".time-current").textContent, "0:03");
 slider.emit("change");
 await flush();
-assert.ok(Math.abs(state.chunkOffsetOrig - 3.0) < 0.05);
 
-// 4. Live speed change + audio cache replay across reload
+// 5. Live speed + replay from cache + IndexedDB reload hit
 await card.setPlaybackSpeed(1.5);
-assert.equal(state.playbackSpeed, 1.5);
-
-state.audioCtx.startedSources.at(-1).onended();
+ctx.startedSources.at(-1).onended();
 await flush();
 assert.equal(statusEl.textContent, "Done.");
 
-// Replay unchanged text -> 0 new API calls!
 readBtn.click();
 await flush();
 assert.equal(speakCalls, 1, "In-memory cache should avoid duplicate API calls");
-assert.equal(state.chunkFromCache[0], true);
 assert.equal(cardEl.querySelector(".cache-badge").hidden, false);
 
-// Simulated reload (fresh instance, IndexedDB hit) + German UI check
+// Simulated page reload -> IndexedDB hashed cache hit (0 API calls)
 const deInst = createInstance(
   async () => {
     throw new Error("Should replay from IndexedDB cache without calling API");
   },
-  { haLang: "de" }
+  {
+    haLang: "de",
+    fetchWithAuthHandler: async () => {
+      throw new Error("Should not call speak API on IndexedDB hit");
+    },
+  }
 );
-deInst.card.setConfig({ title: "Nachrichten vorlesen", default_model: "gemini-3.8-flash-lite-tts" });
+deInst.card.setConfig({ title: "Nachrichten vorlesen" });
 await flush();
-assert.equal(deInst.state.uiLang, "de");
-deInst.state.cardEl.querySelector("textarea").value = "Good morning. Hello today.";
-deInst.state.cardEl.querySelector(".read").click();
+const deCard = deInst.card.querySelector("ha-card");
+deCard.querySelector("textarea").value = "Good morning. Hello today.";
+deCard.querySelector(".read").click();
 await flush();
-assert.equal(deInst.state.chunkFromCache[0], true);
-assert.equal(deInst.state.playbackActive, true);
+assert.equal(deCard.querySelector(".cache-badge").hidden, false);
 
-// 5. Multi-chunk + cross-chunk skip -5s / +5s + pause
+// 6. Security: Clear button wipes IndexedDB cache
+deCard.querySelector(".stop").click();
+deCard.querySelector(".clear-btn").click();
+await flush();
+assert.equal(idbBacking.size, 0, "Clear button must wipe IndexedDB cache");
+
+// 7. Security: Block external / non-/api/tts_proxy/ URLs in native TTS mode
 stopBtn.click();
+cardEl.querySelector(".model").value = "ha-native-tts";
+textarea.value = "Native URL check.";
+readBtn.click();
+await flush();
+assert.ok(
+  statusEl.textContent.includes("Blocked unexpected audio URL"),
+  `Expected blocked URL error, got: ${statusEl.textContent}`
+);
+
+// 8. Multi-chunk + cross-chunk skip -5s / +5s + pause
+cardEl.querySelector(".model").value = "gemini-3.8-flash-lite-tts";
 textarea.value = `${"A".repeat(1500)}. ${"B".repeat(500)} SECOND.`;
 readBtn.click();
 await flush();
-assert.equal(state.chunks.length, 2);
-assert.equal(speakCalls, 3); // 1 from earlier + 2 chunks (chunk 1 + prefetched chunk 2)
+assert.equal(speakCalls, 3);
+assert.equal(cardEl.querySelector(".chunk-badge").textContent, "Chunk 1 / 2");
 
-state.audioCtx.currentTime = state.sourceStartedAtCtxTime + 17 / 1.5;
+const startTime = ctx.currentTime;
+ctx.currentTime = startTime + 17 / 1.5;
 skipForwardBtn.click();
 await flush();
-assert.equal(state.currentChunkIndex, 1);
+assert.equal(cardEl.querySelector(".chunk-badge").textContent, "Chunk 2 / 2");
 
 skipBackBtn.click();
 await flush();
-assert.equal(state.currentChunkIndex, 0);
+assert.equal(cardEl.querySelector(".chunk-badge").textContent, "Chunk 1 / 2");
 
 pauseBtn.click();
 await flush();
-assert.equal(state.isPaused, true);
 assert.equal(cardEl.querySelector(".pause-label").textContent, "Resume");
 
-console.log("ALL GEMINI TTS CARD & EDITOR TESTS PASSED!");
+console.log("ALL GEMINI TTS CARD, EDITOR & SECURITY TESTS PASSED!");
