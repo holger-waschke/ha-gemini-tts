@@ -19,6 +19,21 @@ A Home Assistant custom integration with a bundled Lovelace reader card (`custom
 - **Smart audio caching**: Re-clicking **Read aloud** without changing the text/settings replays instantly from memory or IndexedDB with zero extra Gemini API calls.
 - **International UI**: Automatically follows your Home Assistant language (English & German built-in) and includes quick **Paste** and **Clear** helpers.
 
+## Why Gemini TTS vs. Built-in Home Assistant TTS?
+
+Home Assistant's built-in **Google Generative AI** TTS (`tts.google_ai_tts`) is designed for Assist voice replies and short announcements sent to `media_player` smart speakers. **Gemini TTS** complements it by turning any dashboard into a full article reader:
+
+| Capability | Built-in Home Assistant TTS (`tts.*`) | Gemini TTS (`custom:gemini-tts-card`) |
+| --- | --- | --- |
+| **Playback target** | Smart speakers (`media_player.*`) & Assist satellites | **Directly in the browser & iOS/Android Companion App** (iOS-safe Web Audio API) |
+| **Models & narration style** | Standard HA TTS entity (no per-text style prompt) | **Gemini 3.8 Flash-Lite & Flash TTS** with customizable **narration style prompts**, plus optional fallback to any HA `tts.*` entity |
+| **Long articles** | Intended for short phrases (long texts hit limits/timeouts) | **Automatic sentence chunking + background prefetching** for multi-minute articles |
+| **Playback controls** | Basic Play / Stop on a media player | **Live pitch-preserving speed** (`0.75x`–`2.0x`), **scrubbable seek bar**, **cross-chunk `-5s`/`+5s` skip**, Pause/Resume |
+| **Reading experience** | No text reader UI | **Interactive Reading View** with subtle word tracking, **tap any word to jump**, and quick Paste/Clear helpers |
+| **Replay caching** | Re-generates or depends on server TTS cache | **Client-side hashed audio cache** (memory + 60-min TTL IndexedDB) so replaying unchanged text makes **0 API calls** |
+
+Because **Gemini TTS** automatically reuses your existing **Google Generative AI** API key when left blank in the Config Flow, it works seamlessly alongside the official integration.
+
 ## Installation
 
 ### Home Assistant Marketplace / HACS (Recommended)
