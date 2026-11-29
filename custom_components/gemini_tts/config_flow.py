@@ -225,6 +225,9 @@ class GeminiTtsOptionsFlow(config_entries.OptionsFlow):
                     new_data[CONF_API_KEY] = new_api_key
                 elif clear_api_key:
                     new_data.pop(CONF_API_KEY, None)
+                elif existing_key and CONF_API_KEY not in new_data:
+                    # Migrate legacy key stored in entry.options into entry.data.
+                    new_data[CONF_API_KEY] = existing_key
 
                 # Store secret solely in entry.data (never duplicated in options).
                 if new_data != dict(self.config_entry.data):

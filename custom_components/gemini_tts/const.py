@@ -1,7 +1,7 @@
 """Constants for the Gemini TTS integration."""
 
 DOMAIN = "gemini_tts"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 GEMINI_CONVERSATION_DOMAIN = "google_generative_ai_conversation"
 API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
@@ -19,9 +19,11 @@ DEFAULT_STYLE = "Calm, clear narration with natural pacing"
 DEFAULT_ADMIN_ONLY = False
 
 MAX_REQUEST_BODY_BYTES = 16384
+MAX_UPSTREAM_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_MESSAGE_LENGTH = 2000
 MAX_STYLE_LENGTH = 400
 MAX_CONCURRENT_REQUESTS = 3
+SEMAPHORE_ACQUIRE_TIMEOUT = 2.0
 RATE_LIMIT_MAX_REQUESTS = 30
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 

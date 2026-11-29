@@ -40,9 +40,11 @@ from .const import (
     MAX_MESSAGE_LENGTH,
     MAX_REQUEST_BODY_BYTES,
     MAX_STYLE_LENGTH,
+    MAX_UPSTREAM_RESPONSE_BYTES,
     MODELS,
     RATE_LIMIT_MAX_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
+    SEMAPHORE_ACQUIRE_TIMEOUT,
     VOICES,
 )
 
@@ -75,18 +77,10 @@ def get_google_ai_api_key(hass: HomeAssistant) -> str | None:
 def _get_domain_data(hass: HomeAssistant) -> dict[str, Any]:
     data = hass.data.setdefault(DOMAIN, {})
     data.setdefault("active_entries", set())
-    data.setdefault("yaml_enabled", False)
     data.setdefault("rate_limits", {})
     if "semaphore" not in data:
         data["semaphore"] = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
     return data
-
-
-def _is_integration_active(hass: HomeAssistant) -> bool:
-    domain_data = _get_domain_data(hass)
-    if domain_data.get("yaml_enabled"):
-        return True
-    return _get_active_entry(hass) is not None
 
 
 def _get_active_entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -97,15 +91,21 @@ def _get_active_entry(hass: HomeAssistant) -> ConfigEntry | None:
     return None
 
 
+def _is_integration_active(hass: HomeAssistant) -> bool:
+    return _get_active_entry(hass) is not None
+
+
 def _resolve_api_key(hass: HomeAssistant) -> str | None:
     """Resolve Gemini API key from this integration first, falling back to Google Generative AI."""
-    if entry := _get_active_entry(hass):
-        for source in (entry.options, entry.data):
-            raw = source.get(CONF_API_KEY)
-            if isinstance(raw, str):
-                key = raw.strip()
-                if key and is_valid_api_key(key):
-                    return key
+    entry = _get_active_entry(hass)
+    if entry is None:
+        return None
+    for source in (entry.options, entry.data):
+        raw = source.get(CONF_API_KEY)
+        if isinstance(raw, str):
+            key = raw.strip()
+            if key and is_valid_api_key(key):
+                return key
     return get_google_ai_api_key(hass)
 
 
@@ -133,6 +133,8 @@ def _get_defaults(hass: HomeAssistant) -> dict[str, str]:
 
 def _is_admin_only(hass: HomeAssistant) -> bool:
     entry = _get_active_entry(hass)
+    if entry is None:
+        return True
     return bool(_get_setting(entry, CONF_ADMIN_ONLY, DEFAULT_ADMIN_ONLY))
 
 
@@ -142,7 +144,6 @@ def _check_rate_limit(hass: HomeAssistant, user_key: str) -> bool:
     cutoff = now - RATE_LIMIT_WINDOW_SECONDS
     rate_limits: dict[str, deque[float]] = _get_domain_data(hass)["rate_limits"]
 
-    # Prune inactive user buckets if table grows large
     if len(rate_limits) > 256:
         stale = [k for k, q in rate_limits.items() if not q or q[-1] < cutoff]
         for k in stale:
@@ -155,6 +156,16 @@ def _check_rate_limit(hass: HomeAssistant, user_key: str) -> bool:
         return False
     bucket.append(now)
     return True
+
+
+async def _read_bounded_stream(stream: Any, max_bytes: int) -> bytes | None:
+    """Read an aiohttp StreamReader up to max_bytes, returning None if exceeded."""
+    buf = bytearray()
+    async for chunk in stream.iter_chunked(4096):
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return None
+    return bytes(buf)
 
 
 class GeminiTtsConfigView(HomeAssistantView):
@@ -211,8 +222,8 @@ class GeminiTtsSpeakView(HomeAssistantView):
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
             )
 
-        raw_body = await request.read()
-        if len(raw_body) > MAX_REQUEST_BODY_BYTES:
+        raw_body = await _read_bounded_stream(request.content, MAX_REQUEST_BODY_BYTES)
+        if raw_body is None:
             return self.json_message(
                 "Request body is too large",
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -220,7 +231,7 @@ class GeminiTtsSpeakView(HomeAssistantView):
 
         try:
             data = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             return self.json_message("Invalid JSON body", HTTPStatus.BAD_REQUEST)
 
         if not isinstance(data, dict):
@@ -228,9 +239,21 @@ class GeminiTtsSpeakView(HomeAssistantView):
 
         defaults = _get_defaults(hass)
         raw_message = data.get("message")
-        raw_model = data.get("model") if "model" in data and data.get("model") is not None else defaults["default_model"]
-        raw_voice = data.get("voice") if "voice" in data and data.get("voice") is not None else defaults["default_voice"]
-        raw_style = data.get("style") if "style" in data and data.get("style") is not None else defaults["default_style"]
+        raw_model = (
+            data.get("model")
+            if "model" in data and data.get("model") is not None
+            else defaults["default_model"]
+        )
+        raw_voice = (
+            data.get("voice")
+            if "voice" in data and data.get("voice") is not None
+            else defaults["default_voice"]
+        )
+        raw_style = (
+            data.get("style")
+            if "style" in data and data.get("style") is not None
+            else defaults["default_style"]
+        )
 
         if not isinstance(raw_message, str):
             return self.json_message("Message must be a string", HTTPStatus.BAD_REQUEST)
@@ -295,41 +318,68 @@ class GeminiTtsSpeakView(HomeAssistantView):
             },
         }
 
-        session = async_get_clientsession(hass)
         semaphore: asyncio.Semaphore = _get_domain_data(hass)["semaphore"]
         try:
-            async with semaphore:
-                async with session.post(
-                    API_URL,
-                    headers={"x-goog-api-key": api_key},
-                    json=payload,
-                    timeout=ClientTimeout(total=120),
-                ) as response:
-                    if response.status >= 400:
-                        err_body = await response.text()
-                        _LOGGER.error(
-                            "Gemini TTS API returned HTTP %s: %s",
-                            response.status,
-                            err_body[:500],
-                        )
-                        return self.json_message(
-                            f"Gemini API returned HTTP {response.status}",
-                            HTTPStatus.BAD_GATEWAY,
-                        )
-                    try:
-                        result = await response.json()
-                    except ValueError:
-                        _LOGGER.error("Gemini TTS API returned invalid JSON")
-                        return self.json_message(
-                            "Gemini API returned an invalid response",
-                            HTTPStatus.BAD_GATEWAY,
-                        )
+            await asyncio.wait_for(semaphore.acquire(), timeout=SEMAPHORE_ACQUIRE_TIMEOUT)
+        except TimeoutError:
+            return self.json_message(
+                "TTS service is currently busy, please retry shortly",
+                HTTPStatus.TOO_MANY_REQUESTS,
+            )
+
+        session = async_get_clientsession(hass)
+        try:
+            async with session.post(
+                API_URL,
+                headers={"x-goog-api-key": api_key},
+                json=payload,
+                allow_redirects=False,
+                timeout=ClientTimeout(total=120),
+            ) as response:
+                if 300 <= response.status < 400:
+                    _LOGGER.error("Gemini TTS API returned unexpected redirect HTTP %s", response.status)
+                    return self.json_message(
+                        "Gemini API returned an unexpected redirect",
+                        HTTPStatus.BAD_GATEWAY,
+                    )
+                if response.status >= 400:
+                    err_bytes = await response.content.read(1024)
+                    err_snippet = err_bytes.decode("utf-8", errors="replace")[:500]
+                    _LOGGER.error(
+                        "Gemini TTS API returned HTTP %s: %r",
+                        response.status,
+                        err_snippet,
+                    )
+                    return self.json_message(
+                        f"Gemini API returned HTTP {response.status}",
+                        HTTPStatus.BAD_GATEWAY,
+                    )
+
+                resp_bytes = await _read_bounded_stream(
+                    response.content, MAX_UPSTREAM_RESPONSE_BYTES
+                )
+                if resp_bytes is None:
+                    _LOGGER.error("Gemini TTS API response exceeded size limit")
+                    return self.json_message(
+                        "Gemini API response exceeded maximum size",
+                        HTTPStatus.BAD_GATEWAY,
+                    )
+                try:
+                    result = json.loads(resp_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    _LOGGER.error("Gemini TTS API returned invalid JSON")
+                    return self.json_message(
+                        "Gemini API returned an invalid response",
+                        HTTPStatus.BAD_GATEWAY,
+                    )
         except (ClientError, TimeoutError) as err:
             _LOGGER.error("Gemini TTS API request failed: %s", err)
             return self.json_message(
                 "Gemini API request failed",
                 HTTPStatus.BAD_GATEWAY,
             )
+        finally:
+            semaphore.release()
 
         if not isinstance(result, dict):
             return self.json_message(
@@ -400,10 +450,7 @@ async def _async_register_resources(hass: HomeAssistant) -> None:
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up the Gemini TTS component (supports YAML or Config Entry)."""
-    if DOMAIN in config:
-        _get_domain_data(hass)["yaml_enabled"] = True
-        await _async_register_resources(hass)
+    """Set up the Gemini TTS component (configured via UI Config Entry)."""
     return True
 
 

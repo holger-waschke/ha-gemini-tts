@@ -683,4 +683,43 @@ pauseBtn.click();
 await flush();
 assert.equal(cardEl.querySelector(".pause-label").textContent, "Resume");
 
+// 9. Security M-2: Clicking Clear during active playback stops playback, clears reader view, and wipes IndexedDB
+clearBtn.click();
+await flush();
+assert.equal(stopBtn.disabled, true, "Clear during playback must stop active playback");
+assert.equal(readerView.textContent, "", "Clear must wipe reader view DOM");
+assert.equal(idbBacking.size, 0, "Clear during playback must wipe IndexedDB");
+
+// 10. Security L-3: Proactive TTL expiry wipe + persist_cache: false proactive wipe on load
+idbBacking.set("meta", { hash: "sha256:old", indices: [0], updatedAt: Date.now() - 2 * 60 * 60 * 1000 });
+idbBacking.set("chunk:0", new ArrayBuffer(16));
+const expiredInst = createInstance(async () => ({}), { haLang: "en" });
+expiredInst.card.setConfig({ title: "TTL Test" });
+await flush();
+assert.equal(idbBacking.size, 0, "Expired IndexedDB cache must be pruned proactively on load");
+
+idbBacking.set("meta", { hash: "sha256:fresh", indices: [0], updatedAt: Date.now() });
+idbBacking.set("chunk:0", new ArrayBuffer(16));
+const kioskInst = createInstance(async () => ({}), { haLang: "en" });
+kioskInst.card.setConfig({ title: "Kiosk", persist_cache: false });
+await flush();
+assert.equal(idbBacking.size, 0, "persist_cache: false must proactively wipe residual IndexedDB cache");
+
+// 11. Security I-5: Encoded path traversal under /api/tts_proxy/ must be blocked
+const travInst = createInstance(
+  async (_m, ep) => (ep === "tts_get_url" ? { path: "/api/tts_proxy/..%2fsecrets" } : {}),
+  { haLang: "en" }
+);
+travInst.card.setConfig({ title: "Traversal Test" });
+await flush();
+const travCard = travInst.card.querySelector("ha-card");
+travCard.querySelector(".model").value = "ha-native-tts";
+travCard.querySelector("textarea").value = "Traversal test.";
+travCard.querySelector(".read").click();
+await flush();
+assert.ok(
+  travCard.querySelector(".status").textContent.includes("Blocked unexpected audio URL"),
+  "Encoded traversal under /api/tts_proxy/ must be blocked"
+);
+
 console.log("ALL GEMINI TTS CARD, EDITOR & SECURITY TESTS PASSED!");

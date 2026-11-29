@@ -1,4 +1,4 @@
-const CARD_VERSION = "1.0.1";
+const CARD_VERSION = "1.0.2";
 const SPEED_STORAGE_KEY = "geminiTtsPlaybackSpeed";
 const SPEED_OPTIONS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2];
 const SKIP_SECONDS = 5;
@@ -326,6 +326,32 @@ async function clearCacheDb() {
       resolve();
     }
   });
+}
+
+async function pruneCacheDb(persistEnabled) {
+  if (!persistEnabled) {
+    await clearCacheDb();
+    return;
+  }
+  const db = await openCacheDb();
+  if (!db) return;
+  const meta = await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(CACHE_STORE_NAME, "readonly");
+      const req = tx.objectStore(CACHE_STORE_NAME).get(CACHE_META_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+  db.close();
+  if (
+    meta &&
+    (typeof meta.updatedAt !== "number" || Date.now() - meta.updatedAt > CACHE_TTL_MS)
+  ) {
+    await clearCacheDb();
+  }
 }
 
 async function loadCacheFromDb(expectedHash) {
@@ -952,6 +978,7 @@ const sharedState = {
   config: null,
   serverDefaults: null,
   serverDefaultsRequested: false,
+  cachePrunedOnLoad: false,
   refreshProtectionApplied: false,
   cancelled: false,
   runId: 0,
@@ -1081,6 +1108,11 @@ class GeminiTtsCard extends HTMLElement {
   setConfig(config) {
     this.config = { ...(config || {}) };
     sharedState.config = this.config;
+    const persistEnabled = this.config.persist_cache !== false;
+    if (!persistEnabled || !sharedState.cachePrunedOnLoad) {
+      sharedState.cachePrunedOnLoad = true;
+      pruneCacheDb(persistEnabled).catch(() => {});
+    }
     this.render();
   }
 
@@ -1892,11 +1924,14 @@ class GeminiTtsCard extends HTMLElement {
       } catch (_) {
         throw new Error(this.t().invalid_audio_url);
       }
-      if (parsedUrl.origin !== origin || !parsedUrl.pathname.startsWith("/api/tts_proxy/")) {
+      if (
+        parsedUrl.origin !== origin ||
+        !/^\/api\/tts_proxy\/[A-Za-z0-9._-]+$/.test(parsedUrl.pathname)
+      ) {
         throw new Error(this.t().invalid_audio_url);
       }
 
-      const response = await fetch(`${parsedUrl.pathname}${parsedUrl.search}`, {
+      const response = await fetch(parsedUrl.pathname, {
         credentials: "same-origin",
         redirect: "error",
         signal: sharedState.abortController?.signal,
@@ -2857,10 +2892,14 @@ class GeminiTtsCard extends HTMLElement {
     });
 
     cardEl.querySelector(".clear-btn").addEventListener("click", () => {
+      this.stop();
       textarea.value = "";
+      const rv = cardEl.querySelector(".reader-view");
+      if (rv) rv.textContent = "";
       sharedState.currentText = "";
       sharedState.audioCache = null;
       clearCacheDb().catch(() => {});
+      this.setStatusText("");
       this.updateCharCount();
     });
 
