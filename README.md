@@ -5,6 +5,8 @@
 
 A Home Assistant custom integration with a bundled Lovelace reader card (`custom:gemini-tts-card`) for reading articles and long texts aloud directly in your browser or the Home Assistant Companion App (including iOS WebKit) using **Google Gemini 3.8 TTS**.
 
+![Gemini TTS Reader Card](docs/screenshot.png)
+
 ## Features
 
 - **Gemini 3.8 Flash-Lite & Flash TTS** with all 30 built-in Gemini voices and customizable narration style prompts, plus optional fallback to any Home Assistant native `tts.*` entity.
